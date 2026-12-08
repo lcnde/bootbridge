@@ -1,0 +1,17 @@
+[Unit]
+Description=bootbridge: last sync at shutdown
+# Units are stopped in reverse order at shutdown: being ordered After= the local file systems,
+# this one stops (and syncs) before they are unmounted. If the boot sync is still running,
+# bootbridge waits for it (flock).
+After=local-fs.target bootbridge.service
+ConditionPathExists=/etc/bootbridge.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+ExecStop=/usr/local/sbin/bootbridge
+TimeoutStopSec=10min
+
+[Install]
+WantedBy=multi-user.target

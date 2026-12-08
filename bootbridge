@@ -1,0 +1,178 @@
+#!/bin/bash
+# bootbridge - keep a folder in sync between Linux and a BitLocker-encrypted NTFS partition
+# shared with Windows on a dual-boot machine.
+#
+# The partition is unlocked and mounted only for the few seconds of each sync, then unmounted
+# and locked again. The actual synchronization is done by Unison; the data-safety settings
+# (marker file, confirmbigdel, backups) live in the Unison profile ~/.unison/bootbridge.prf.
+#
+# Usage: bootbridge          sync now (also run by bootbridge.timer and bootbridge-shutdown.service)
+#        bootbridge --init   first run: create the folder on the partition and the marker files,
+#                            sync, then enable automatic syncs at boot and shutdown
+#        bootbridge --check  sanity check, read-only: installation, last syncs, and a byte-by-byte
+#                            comparison of the two copies (nothing is written)
+#        bootbridge --resolve  resolve conflicts: mount the partition like a sync and run Unison
+#                            interactively, to choose for each changed file which version wins
+#
+# Exit codes: 0 ok; 1 setup problem or some conflicts skipped (nothing lost); 2 some files failed;
+#             3 fatal Unison error (for example a missing marker file).
+# SPDX-License-Identifier: MIT
+# SC2015: every "A && B || C" here is intended: B is an echo (or id -g right after id -u) and cannot fail.
+# shellcheck disable=SC2015,SC2001
+set -u
+
+CONF=/etc/bootbridge.conf
+MAP=bootbridge
+LOCK=/run/bootbridge.lock
+MARKER=.bootbridge-root
+
+die() { echo "bootbridge: $1" >&2; exit 1; }
+
+case "${1:-}" in
+  ""|--init|--check|--resolve) ;;
+  -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  *) die "unknown option: $1 (see --help)" ;;
+esac
+
+[ "$(id -u)" = 0 ] || die "must be run as root (sudo)."
+if [ "${1:-}" = --resolve ] && [ ! -t 0 ]; then die "--resolve is interactive: run it in a terminal."; fi
+# The configuration is sourced as root: it must belong to root and not be writable by others.
+[ -f "$CONF" ] || die "missing $CONF (run install.sh)."
+[ "$(stat -c %u "$CONF")" = 0 ] && [ -z "$(find "$CONF" -perm /022)" ] \
+  || die "$CONF must be owned by root and not writable by group or others."
+# shellcheck source=/dev/null
+. "$CONF"
+for v in BB_DEVICE BB_KEYFILE BB_USER BB_LOCAL BB_REMOTE_DIR; do
+  [ -n "${!v:-}" ] || die "$v is not set in $CONF."
+done
+[ -d "$BB_LOCAL" ] || die "local folder $BB_LOCAL does not exist."
+case "/$BB_REMOTE_DIR/" in */../*|*/./*|//*) die "BB_REMOTE_DIR must be a relative path inside the partition." ;; esac
+if [ "${1:-}" = --init ] && [ -e "$BB_LOCAL/$MARKER" ]; then
+  die "already initialized ($BB_LOCAL/$MARKER exists): sync with 'sudo bootbridge'."
+fi
+MNT=${BB_MOUNTPOINT:-/mnt/bootbridge}
+REMOTE=$MNT/$BB_REMOTE_DIR
+UNISON=${BB_UNISON:-$(command -v unison || echo /home/linuxbrew/.linuxbrew/bin/unison)}
+U_HOME=$(getent passwd "$BB_USER" | cut -d: -f6)
+U_UID=$(id -u "$BB_USER") && U_GID=$(id -g "$BB_USER") || die "user $BB_USER not found."
+[ -x "$UNISON" ] || die "unison not found (set BB_UNISON in $CONF)."
+# Without the profile Unison exits with code 1, the same code as for skipped conflicts: check it first.
+[ -f "$U_HOME/.unison/bootbridge.prf" ] || die "missing Unison profile $U_HOME/.unison/bootbridge.prf (run install.sh again)."
+
+notify() {   # print the message and, if the user has a desktop session, show it as a notification
+  echo "bootbridge: $1"
+  local bus=/run/user/$U_UID/bus
+  [ -S "$bus" ] && runuser -u "$BB_USER" -- env DBUS_SESSION_BUS_ADDRESS="unix:path=$bus" \
+    notify-send -i dialog-warning "bootbridge" "$1" 2>/dev/null
+}
+
+cleanup() {  # unmount and lock; always runs on exit, also after an error
+  if mountpoint -q "$MNT"; then
+    umount "$MNT" || { notify "Could not unmount $MNT: it stays mounted. Do not force a power-off."; return; }
+  fi
+  if [ -e "/dev/mapper/$MAP" ]; then cryptsetup close "$MAP"; fi
+}
+
+if [ "${1:-}" = --check ]; then
+  FAILS=0
+  ok()  { echo "OK    $1"; }
+  bad() { echo "FAIL  $1"; FAILS=$((FAILS + 1)); }
+  info() { echo "--    $1"; }
+  [ "$(stat -c '%u %a' "$BB_KEYFILE" 2>/dev/null)" = "0 600" ] \
+    && ok "key file $BB_KEYFILE (root only)" || bad "key file $BB_KEYFILE missing or readable by others (run install.sh)"
+  for u in bootbridge.timer bootbridge-shutdown.service; do
+    [ "$(systemctl is-enabled "$u" 2>/dev/null)" = enabled ] \
+      && ok "$u enabled" || bad "$u not enabled: automatic syncs are off"
+  done
+  systemctl is-active -q bootbridge-shutdown.service \
+    && ok "sync at shutdown armed" || bad "bootbridge-shutdown.service not active: no sync at the next shutdown (sudo systemctl start bootbridge-shutdown.service)"
+  PARTUUID=$(lsblk -ndo PARTUUID "$(readlink -f "$BB_DEVICE")" 2>/dev/null)
+  [ -n "$PARTUUID" ] && grep -qs "$PARTUUID" /etc/udev/rules.d/99-bootbridge.rules \
+    && ok "partition hidden from the file manager" || bad "udev rule for the partition missing (run install.sh)"
+  T=$(systemctl show -p ExecMainExitTimestamp --value bootbridge.service)
+  if [ -z "$T" ]; then info "no sync at boot yet since this boot"
+  elif [ "$(systemctl show -p Result --value bootbridge.service)" = success ]; then ok "last sync at boot ($T) succeeded"
+  else bad "last sync at boot ($T) reported a problem (journalctl -u bootbridge)"; fi
+  J=$(journalctl -b -1 -u bootbridge-shutdown -o cat 2>/dev/null)
+  if grep -q -e "Failed with result" -e "^bootbridge: " <<< "$J"; then bad "last sync at shutdown reported a problem (journalctl -b -1 -u bootbridge-shutdown)"
+  elif grep -q "Deactivated successfully" <<< "$J"; then ok "last sync at shutdown succeeded"
+  else info "no sync at shutdown recorded in the previous boot"; fi
+fi
+
+exec 9>"$LOCK"
+flock -w 300 9 || die "another sync has been running for more than 5 minutes."
+trap cleanup EXIT
+cleanup      # if a previous run was interrupted, start clean
+
+mkdir -p "$MNT"
+if [ "${1:-}" = --check ]; then
+  # Read-only at both levels: nothing on the partition can change.
+  cryptsetup open --readonly --type bitlk --key-file "$BB_KEYFILE" "$BB_DEVICE" "$MAP" \
+    && mount -t ntfs-3g -o "ro,uid=$U_UID,gid=$U_GID,umask=022" "/dev/mapper/$MAP" "$MNT" \
+    || { bad "could not unlock or mount the partition read-only"; exit 1; }
+  ok "partition unlocked and mounted read-only"
+  [ -e "$BB_LOCAL/$MARKER" ] && [ -e "$REMOTE/$MARKER" ] \
+    && ok "marker files on both sides" || bad "marker file missing on one side (not initialized? sudo bootbridge --init)"
+  # Skip the files Unison ignores (the "ignore = Name" lines of the profile).
+  X=()
+  while IFS= read -r p; do X+=(-x "$p"); done < <(sed -n 's/^ignore = Name //p' "$U_HOME/.unison/bootbridge.prf")
+  echo "      comparing the two copies byte by byte..."
+  DIFF=$(diff -rq "${X[@]}" "$BB_LOCAL" "$REMOTE" 2>&1)
+  if [ -z "$DIFF" ]; then
+    ok "the two copies are identical"
+  else
+    bad "$(wc -l <<< "$DIFF") difference(s) between the two copies:"
+    sed 's/^/        /' <<< "$DIFF"
+    echo "      Files changed after the last sync differ until the next one: run 'sudo bootbridge', then check again."
+  fi
+  echo
+  if [ "$FAILS" = 0 ]; then echo "All checks passed."; else echo "$FAILS check(s) failed."; fi
+  [ "$FAILS" = 0 ]; exit
+fi
+cryptsetup open --type bitlk --key-file "$BB_KEYFILE" "$BB_DEVICE" "$MAP" \
+  || { notify "Could not unlock the BitLocker partition."; exit 1; }
+# norecover: if Windows was not shut down cleanly, ntfs-3g refuses to mount
+# (the default "recover" would clear the NTFS log file).
+mount -t ntfs-3g -o "rw,norecover,windows_names,noatime,uid=$U_UID,gid=$U_GID,umask=022" "/dev/mapper/$MAP" "$MNT" \
+  || { notify "Mount refused: Windows was not shut down cleanly. Boot Windows and shut it down normally."; exit 1; }
+# If Windows is hibernated or uses Fast Startup, ntfs-3g mounts read-only: do not sync.
+findmnt -no OPTIONS "$MNT" | grep -qw rw \
+  || { notify "The partition is read-only: disable Fast Startup in Windows ('powercfg /h off')."; exit 1; }
+
+if [ "${1:-}" = --resolve ]; then
+  # Same mount and lock as a sync, but Unison asks what to do with each changed file.
+  runuser -u "$BB_USER" -- mkdir -p "$U_HOME/.local/share/bootbridge/backup" "$U_HOME/.local/state/bootbridge"
+  runuser -u "$BB_USER" -- env HOME="$U_HOME" "$UNISON" bootbridge -root "$BB_LOCAL" -root "$REMOTE" \
+    -backupdir "$U_HOME/.local/share/bootbridge/backup" -logfile "$U_HOME/.local/state/bootbridge/unison.log" -ui text
+  exit
+fi
+
+if [ "${1:-}" = --init ]; then
+  echo "Local folder:     $BB_LOCAL"
+  echo "Partition folder: $REMOTE ($([ -d "$REMOTE" ] && echo exists || echo will be created))"
+  echo "Files that exist on one side only are copied to the other side. Files that differ are"
+  echo "left untouched on both sides and reported as conflicts. Nothing is deleted."
+  if [ -t 0 ]; then
+    read -r -p "Continue? [y/N] " answer
+    [ "$answer" = y ] || [ "$answer" = Y ] || { echo "Nothing done."; exit 1; }
+  fi
+  mkdir -p "$REMOTE" && touch "$REMOTE/$MARKER" || exit 1
+  runuser -u "$BB_USER" -- touch "$BB_LOCAL/$MARKER" || exit 1
+fi
+
+runuser -u "$BB_USER" -- mkdir -p "$U_HOME/.local/share/bootbridge/backup" "$U_HOME/.local/state/bootbridge"
+runuser -u "$BB_USER" -- env HOME="$U_HOME" "$UNISON" bootbridge -root "$BB_LOCAL" -root "$REMOTE" \
+  -backupdir "$U_HOME/.local/share/bootbridge/backup" -logfile "$U_HOME/.local/state/bootbridge/unison.log" \
+  -batch -ui text -silent
+RC=$?
+case $RC in
+  0) ;;
+  1) notify "Some files changed on both Linux and Windows: Unison left them untouched. To choose which version wins: sudo bootbridge --resolve" ;;
+  *) notify "Sync incomplete (Unison exit code $RC). Details: ~/.local/state/bootbridge/unison.log" ;;
+esac
+
+if [ "${1:-}" = --init ] && [ "$RC" -le 1 ]; then
+  systemctl enable --now bootbridge.timer bootbridge-shutdown.service \
+    && echo "bootbridge: automatic sync enabled (2 minutes after boot and at shutdown)."
+fi
+exit $RC

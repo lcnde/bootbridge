@@ -1,0 +1,9 @@
+[Unit]
+Description=bootbridge: sync a folder with the BitLocker partition shared with Windows
+After=local-fs.target
+ConditionPathExists=/etc/bootbridge.conf
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bootbridge
+TimeoutStartSec=30min

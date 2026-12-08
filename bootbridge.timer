@@ -1,0 +1,10 @@
+[Unit]
+Description=bootbridge: sync 2 minutes after boot
+
+[Timer]
+# Only at boot: the last sync before power-off is done by bootbridge-shutdown.service.
+OnBootSec=2min
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target

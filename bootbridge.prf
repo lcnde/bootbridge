@@ -1,0 +1,37 @@
+# Unison profile used by bootbridge (installed as ~/.unison/bootbridge.prf).
+# The two roots, the backup directory and the log file are passed on the command line by
+# /usr/local/sbin/bootbridge, which reads them from /etc/bootbridge.conf.
+
+# --- Data safety ---
+# Unison stops if this file is missing in either folder (for example, partition not mounted).
+mountpoint = .bootbridge-root
+# Unison stops instead of propagating it if every file of one replica has disappeared.
+# Note: deleting many files (but not all) on one side DOES propagate; the deleted files are
+# kept in the backup directory (see below).
+confirmbigdel = true
+# Every file that is overwritten or deleted, on either side, is first saved in the backup
+# directory (on the Linux side), up to 10 versions per file.
+backup = Name *
+backuploc = central
+maxbackups = 10
+
+# --- NTFS ---
+# NTFS has no Linux permissions: do not sync them and do not touch them.
+perms = 0
+dontchmod = true
+times = true
+
+# --- Change detection ---
+# Compare file contents at every sync instead of trusting modification time and size: with
+# fastcheck, a file rewritten with the same size right after being modified just before a sync
+# was never detected (tested with Unison 2.54). Costs one full read of both folders per sync.
+fastcheck = false
+
+# --- Temporary and lock files that must not be synced ---
+ignore = Name ~$*
+ignore = Name .~lock.*#
+ignore = Name ~syncthing~*.tmp
+ignore = Name .syncthing.*.tmp
+ignore = Name .stversions
+ignore = Name Thumbs.db
+ignore = Name .Trash-*

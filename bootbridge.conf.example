@@ -1,0 +1,18 @@
+# /etc/bootbridge.conf - written by install.sh. Must be owned by root, mode 644 or stricter.
+# Sourced by /usr/local/sbin/bootbridge as a shell script: VAR=value, no spaces around "=".
+
+# The BitLocker partition (a stable path: use /dev/disk/by-partuuid/...)
+BB_DEVICE=/dev/disk/by-partuuid/00000000-0000-0000-0000-000000000000
+# File with the BitLocker password (no trailing newline), recovery passphrase or .BEK key.
+# Owned by root, mode 600. Keep it on an encrypted Linux disk.
+BB_KEYFILE=/etc/bootbridge/key
+# The Linux user that owns the local folder
+BB_USER=alice
+# The local folder (on Linux)
+BB_LOCAL=/home/alice/Shared
+# The folder on the partition, relative to its root
+BB_REMOTE_DIR=Shared
+# Optional: where the partition is mounted during a sync (default /mnt/bootbridge)
+#BB_MOUNTPOINT=/mnt/bootbridge
+# Optional: path of the unison binary (default: found in PATH, then Homebrew)
+#BB_UNISON=/home/linuxbrew/.linuxbrew/bin/unison
